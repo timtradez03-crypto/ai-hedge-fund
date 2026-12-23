@@ -1,0 +1,32 @@
+# Memecoin desk paper bot
+
+Paper only: there is no wallet, key or order-sending code here.
+
+    pip install requests pyyaml
+    python -m desk.bot --minutes 60   # omit --minutes to run until Ctrl-C
+    python -m desk.bot --status
+    python -m pytest desk
+
+- `filters.yaml`: the owner's entry filters, run in order. The first one that
+  isn't green skips the coin. Data that can't prove a pass is not green.
+- `log.csv`: every coin looked at. Prices are SOL per token; `pnl_pct` is after
+  pool fees, price impact and an assumed 0.0001 SOL per transaction.
+- `state.json`: the paper account (local, not in git). `--balance` sets the
+  starting SOL on the first run only.
+
+How the rules are applied:
+
+- **Stop -12%** is measured on what the position would sell for, costs included.
+  It is checked about every 5 seconds, so a fast drop can land well past it.
+- **Time stop**: from minute 20 on, exit whenever price is within 5% of entry.
+  A coin up 5% or more is held. There is no take-profit rule.
+- **Daily cap -8%** blocks new buys until 00:00 UTC. Open positions keep their
+  own stops.
+- **Slippage 3%, one retry**: a fill fails if the quote worsens by more than 3%
+  within 2 seconds, twice. A failed exit is tried again on the next pass.
+- **Unsellable**: no sell route for 5 minutes is booked as a total loss.
+
+Limits: only pairs GeckoTerminal lists as new are seen, and each pool is judged
+once. Stops are not watched while the bot is off. Holder data comes from
+RugCheck and can lag. Bundle and copycat thresholds are at the top of
+`checks.py`.

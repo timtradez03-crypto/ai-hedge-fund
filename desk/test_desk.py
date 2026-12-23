@@ -1,0 +1,228 @@
+import csv
+
+import pytest
+
+from desk import checks
+from desk.bot import Desk, FEE_LAMPORTS, LAMPORTS
+from desk.checks import Candidate, compare, evaluate, load_filters
+from desk.sources import DataUnavailable, NoRoute, WSOL
+
+SUPPLY = 1_000_000_000_000_000
+DAY = 1_797_940_800  # 2026-12-22T12:00:00Z
+
+
+class Fake:
+    """A coin that passes everything. Tests break one thing at a time."""
+
+    def __init__(self):
+        self.info = {"supply": str(SUPPLY), "decimals": 6, "mintAuthority": None, "freezeAuthority": None}
+        self.lp_left = 0
+        self.rug = {
+            "creator": "dev",
+            "creatorBalance": 0,
+            "knownAccounts": {},
+            "topHolders": [{"owner": "POOL", "amount": SUPPLY // 5}] + [{"owner": f"w{i}", "amount": SUPPLY * (30 - i) // 2000} for i in range(10)],
+            "markets": [{"pubkey": "POOL", "mintLP": "LP", "lp": {"reserveSupply": 1000}}],
+        }
+        self.pairs, self.busy, self.funders = [], set(), {}
+        self.launch_txs = 1
+        self.sim = (None, 995, 1000)
+        self.price = 1e-3  # lamports per raw token
+        self.error, self.calls = None, []
+        self.pools = [pool()]
+
+    def new_pools(self, page=1):
+        return self.pools
+
+    def report(self, mint):
+        self.calls.append("report")
+        return self.rug
+
+    def mint_info(self, mint):
+        if self.error:
+            raise self.error
+        return self.info
+
+    def token_supply(self, mint):
+        return self.lp_left
+
+    def same_ticker(self, ticker):
+        return self.pairs
+
+    def signatures(self, address, before=None):
+        self.calls.append("signatures")
+        if address == "MINT":
+            return [{"slot": 9, "signature": "x"}] + [{"slot": 1, "signature": "x"}] * self.launch_txs
+        return [{"slot": 1, "signature": address}] * (1000 if address in self.busy else 3)
+
+    def transaction(self, wallet):
+        info = {"source": self.funders.get(wallet, "f-" + wallet), "destination": wallet}
+        return {"transaction": {"message": {"accountKeys": [{"pubkey": "x"}], "instructions": [{"programId": checks.SYSTEM_PROGRAM, "parsed": {"info": info}}]}}}
+
+    def quote(self, sell, buy, amount, slippage_bps=300):
+        if self.error:
+            raise self.error
+        return {"outAmount": str(int(amount / self.price if sell == WSOL else amount * self.price))}
+
+    def simulate_sell(self, holder, mint, amount):
+        return self.sim
+
+
+def pool(**kw):
+    return {"pool": "POOL", "mint": "MINT", "ticker": "NEW", "dex": "pumpswap", "liquidity": 9000.0, **kw}
+
+
+@pytest.fixture
+def fake():
+    return Fake()
+
+
+@pytest.fixture
+def desk(fake, tmp_path):
+    d = Desk(fake, 10, tmp_path / "state.json", tmp_path / "log.csv", clock=lambda: d.now, sleep=lambda s: None)
+    d.now = DAY
+    return d
+
+
+def rows(desk):
+    return list(csv.DictReader(desk.log_file.open()))
+
+
+def verdict(fake, **kw):
+    return evaluate(Candidate(fake, pool(**kw), LAMPORTS // 5), load_filters())
+
+
+def test_good_coin_is_all_green(fake):
+    assert verdict(fake) == (True, "SCOUT, SAFETY and CLUSTER green")
+
+
+def test_rules_compare_at_the_boundary():
+    assert compare(25, "<= 25") and not compare(25.01, "<= 25")
+    assert compare(8000, ">= 8000") and not compare(7999, ">= 8000")
+    assert compare(100, 100) and not compare(99.9, 100)
+
+
+def test_filters_must_be_complete(tmp_path):
+    f = tmp_path / "f.yaml"
+    f.write_text(checks.FILTERS_FILE.read_text().replace('  - top10_pct:        "<= 25"     # SAFETY\n', ""))
+    with pytest.raises(ValueError):
+        load_filters(f)
+
+
+@pytest.mark.parametrize(
+    "expected, change",
+    [
+        ("mint_authority", lambda f: f.info.update(mintAuthority="a")),
+        ("freeze_authority", lambda f: f.info.update(freezeAuthority="a")),
+        ("lp_burned_pct", lambda f: setattr(f, "lp_left", 1)),
+        ("top10_pct", lambda f: f.rug["topHolders"].append({"owner": "whale", "amount": SUPPLY // 4})),
+        ("dev_wallet_pct", lambda f: f.rug.update(creatorBalance=SUPPLY * 6 // 100)),
+        ("dev_wallet_pct", lambda f: f.rug.update(creator=None)),
+        ("sell_sim", lambda f: setattr(f, "sim", (None, 980, 1000))),
+        ("sell_sim", lambda f: setattr(f, "sim", ("custom program error", 0, 1000))),
+        ("sell_sim", lambda f: f.info.update(extensions=[{"extension": "permanentDelegate"}])),
+        ("bundled_wallets", lambda f: f.rug.update(graphInsidersDetected=3)),
+        ("bundled_wallets", lambda f: setattr(f, "launch_txs", 4)),
+        ("bundled_wallets", lambda f: f.funders.update(w1="boss", w7="boss")),
+        ("bundled_wallets", lambda f: [h.update(amount=SUPPLY // 100) for h in f.rug["topHolders"][1:4]]),
+        ("bundled_wallets", lambda f: f.busy.add("w3")),
+        ("copycat_ticker", lambda f: f.pairs.append({"baseToken": {"symbol": "$new", "address": "OLD"}, "volume": {"h24": 500_000}})),
+    ],
+)
+def test_one_red_skips(fake, expected, change):
+    change(fake)
+    ok, reason = verdict(fake)
+    assert not ok and f"[{expected}]" in reason
+
+
+def test_unindexed_pool_liquidity_is_looked_up(fake):
+    fake.pool_liquidity = lambda pool: 8000.0
+    assert verdict(fake, liquidity=None)[0]
+    fake.pool_liquidity = lambda pool: 7000.0
+    assert not verdict(fake, liquidity=None)[0]
+
+
+def test_cheapest_check_stops_first(fake):
+    assert not verdict(fake, liquidity=7999.0)[0]
+    assert not verdict(fake, dex="raydium")[0]
+    assert not verdict(fake, dex="pump-fun", liquidity=None)[0]
+    assert fake.calls == []
+
+
+def test_buy_is_two_percent_then_stop_and_no_reentry(desk, fake):
+    desk.scan()
+    p = desk.state["positions"]["MINT"]
+    assert p["cost"] == LAMPORTS // 5 + FEE_LAMPORTS
+    fake.price *= 0.89
+    desk.watch()
+    assert "MINT" in desk.state["positions"]
+    fake.price *= 0.98
+    desk.watch()
+    assert not desk.state["positions"] and [r["verdict"] for r in rows(desk)] == ["BUY", "SELL"]
+    assert float(rows(desk)[1]["pnl_pct"]) == pytest.approx(-12.9, abs=0.2)
+    desk.consider(pool(pool="POOL2") | {"pool": "POOL"})
+    assert "no re-entry" in rows(desk)[-1]["reason"]
+    desk.now += 86400
+    assert desk.risk("MINT")[0] > 0
+
+
+def test_never_averages_down(desk):
+    desk.scan()
+    desk.consider(pool())
+    assert "never average down" in rows(desk)[-1]["reason"]
+
+
+@pytest.mark.parametrize("factor, minutes, held", [(1.04, 19, True), (1.04, 20, False), (1.06, 20, True), (0.94, 20, True)])
+def test_time_stop(desk, fake, factor, minutes, held):
+    desk.scan()
+    fake.price *= factor
+    desk.now += minutes * 60
+    desk.watch()
+    assert ("MINT" in desk.state["positions"]) is held
+
+
+def test_daily_loss_cap_blocks_entries_until_tomorrow(desk):
+    desk.risk("X")
+    desk.state["cash"] = int(desk.state["cash"] * 0.92)
+    assert "daily loss cap" in desk.risk("X")[1]
+    desk.now += 86400
+    assert desk.risk("X")[0] > 0
+
+
+def test_executor_gives_up_after_one_retry(desk, fake):
+    quotes = iter([100, 96, 100, 96, 100, 100])
+    fake.quote = lambda *a, **k: {"outAmount": next(quotes)}
+    assert desk.fill(WSOL, "MINT", 1) is None
+    assert next(quotes) == 100
+
+
+def test_unsellable_coin_becomes_a_total_loss(desk, fake):
+    desk.scan()
+    fake.error = NoRoute("x")
+    desk.watch()
+    desk.now += 300
+    desk.watch()
+    assert rows(desk)[-1]["pnl_pct"] == "-100.00"
+
+
+def test_outage_never_closes_or_buys(desk, fake):
+    desk.scan()
+    fake.error = DataUnavailable("x")
+    desk.watch()
+    assert "MINT" in desk.state["positions"]
+    for _ in range(4):
+        desk.consider(pool(pool="POOL2"), desk.retry.get("POOL2", (0, 0))[1])
+    assert "data unavailable" in rows(desk)[-1]["reason"]
+
+
+def test_state_survives_restart_and_pools_are_logged_once(desk, fake):
+    desk.scan()
+    again = Desk(fake, 99, desk.state_file, desk.log_file, clock=lambda: DAY)
+    assert again.state["positions"].keys() == {"MINT"}
+    again.scan()
+    assert len(rows(again)) == 1
+
+
+def test_token_text_cannot_become_a_formula_or_new_row(desk):
+    desk.log("=HYPERLINK(1)\nBUY", "MINT", "SKIP", "SCOUT")
+    assert rows(desk)[0]["ticker"] == "'=HYPERLINK(1) BUY"

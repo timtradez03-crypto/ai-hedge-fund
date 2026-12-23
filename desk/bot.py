@@ -1,0 +1,291 @@
+"""Paper-trading bot for the memecoin desk.
+
+    python -m desk.bot --minutes 60     # scan and paper trade for an hour
+    python -m desk.bot --status         # show the paper account
+
+It has no wallet, key or order-sending code. Fills are live Jupiter quotes, so
+they include pool fees and price impact.
+"""
+
+import argparse
+import csv
+from datetime import datetime, timezone
+import fcntl
+import json
+import os
+from pathlib import Path
+import threading
+import time
+
+from desk.checks import Candidate, evaluate, load_filters
+from desk.sources import DataUnavailable, NoRoute, Sources, WSOL
+
+HERE = Path(__file__).parent
+LAMPORTS = 1_000_000_000
+
+# RISK and EXECUTOR rules. Only the owner changes these.
+SIZE = 0.02
+STOP = -0.12
+TIME_STOP_SECONDS = 20 * 60
+TIME_STOP_MOVE = 0.05
+DAILY_LOSS_CAP = -0.08
+SLIPPAGE = 0.03
+RETRIES = 1
+
+FEE_LAMPORTS = 100_000  # assumed network + priority fee per transaction
+LATENCY_SECONDS = 2  # assumed gap between deciding and landing
+SCAN_SECONDS = 20
+WATCH_SECONDS = 5
+UNSELLABLE_SECONDS = 300
+DATA_ATTEMPTS, DATA_RETRY_SECONDS = 4, 45
+
+
+def utc(ts):
+    return datetime.fromtimestamp(ts, timezone.utc)
+
+
+def clean(text):
+    """Token text is untrusted: one short printable line, never a spreadsheet formula."""
+    text = "".join(ch if ch.isprintable() else " " for ch in str(text))[:200]
+    return "'" + text if text[:1] in ("=", "+", "-", "@") else text
+
+
+class Desk:
+    def __init__(self, sources, balance_sol=10.0, state_file=HERE / "state.json", log_file=HERE / "log.csv", clock=time.time, sleep=time.sleep):
+        self.sources, self.clock, self.sleep = sources, clock, sleep
+        self.state_file, self.log_file = Path(state_file), Path(log_file)
+        self.filters = load_filters()
+        self.lock = threading.RLock()
+        self.retry = {}  # pool address -> (pool, attempts, next try)
+        if self.state_file.exists():
+            self.state = json.loads(self.state_file.read_text())
+        else:
+            cash = int(balance_sol * LAMPORTS)
+            self.state = {"start": cash, "cash": cash, "day": "", "day_start": cash, "positions": {}, "stopped": {}, "seen": {}, "closed": []}
+
+    # --- records
+
+    def save(self):
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.state))
+        os.replace(tmp, self.state_file)
+
+    def log(self, ticker, mint, verdict, reason, entry="", exit_="", pnl=""):
+        new = not self.log_file.exists()
+        with self.log_file.open("a", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            if new:
+                w.writerow(["time_utc", "mode", "ticker", "mint", "verdict", "reason", "entry_price", "exit_price", "pnl_pct"])
+            w.writerow([utc(self.clock()).strftime("%Y-%m-%dT%H:%M:%SZ"), "PAPER", clean(ticker), clean(mint), verdict, clean(reason), entry, exit_, pnl])
+        if not reason.startswith("SCOUT"):
+            print(f"{utc(self.clock()):%H:%M:%S} {verdict} {clean(ticker)}: {clean(reason)} {pnl}", flush=True)
+
+    # --- RISK
+
+    def equity(self):
+        return self.state["cash"] + sum(p["value"] for p in self.state["positions"].values())
+
+    def roll_day(self):
+        today = utc(self.clock()).date().isoformat()
+        if self.state["day"] != today:
+            self.state["day"], self.state["day_start"] = today, self.equity()
+            self.state["stopped"] = {m: d for m, d in self.state["stopped"].items() if d == today}
+            cutoff = self.clock() - 86400
+            self.state["seen"] = {k: t for k, t in self.state["seen"].items() if t > cutoff}
+
+    def risk(self, mint):
+        """(position size in lamports, or 0, and the reason)."""
+        with self.lock:
+            self.roll_day()
+            if mint in self.state["positions"]:
+                return 0, "RISK red: already holding, never average down"
+            if mint in self.state["stopped"]:
+                return 0, "RISK red: stopped out today, no re-entry"
+            day = self.equity() / self.state["day_start"] - 1
+            if self.equity() <= round(self.state["day_start"] * (1 + DAILY_LOSS_CAP)):
+                return 0, f"RISK red: daily loss cap hit ({day:.1%})"
+            size = int(self.equity() * SIZE)
+            if size + FEE_LAMPORTS > self.state["cash"]:
+                return 0, "RISK red: not enough free cash"
+            return size, "RISK green"
+
+    # --- EXECUTOR (paper)
+
+    def fill(self, sell, buy, amount):
+        """Output amount, or None if both tries miss by more than the slippage limit."""
+        for _ in range(1 + RETRIES):
+            expected = int(self.sources.quote(sell, buy, amount)["outAmount"])
+            self.sleep(LATENCY_SECONDS)
+            got = int(self.sources.quote(sell, buy, amount)["outAmount"])
+            if got >= expected * (1 - SLIPPAGE):
+                return got
+        return None
+
+    def enter(self, pool, reason):
+        mint, ticker = pool["mint"], pool["ticker"]
+        size, why = self.risk(mint)
+        if not size:
+            return self.log(ticker, mint, "SKIP", why)
+        try:
+            tokens = self.fill(WSOL, mint, size)
+            if tokens is None:
+                return self.log(ticker, mint, "SKIP", "EXECUTOR: slippage above 3% twice")
+            value = int(self.sources.quote(mint, WSOL, tokens)["outAmount"]) - FEE_LAMPORTS
+        except NoRoute as e:
+            return self.log(ticker, mint, "SKIP", f"EXECUTOR: no route ({e})")
+        cost = size + FEE_LAMPORTS
+        if value / cost - 1 <= STOP:
+            return self.log(ticker, mint, "SKIP", f"RISK red: selling straight back would lose {1 - value / cost:.1%}, past the stop")
+        entry = size / LAMPORTS / (tokens / 10 ** pool["decimals"])
+        with self.lock:
+            self.state["cash"] -= cost
+            now = self.clock()
+            self.state["positions"][mint] = {"ticker": ticker, "tokens": tokens, "decimals": pool["decimals"], "cost": cost, "entry": entry, "opened": now, "mark": value, "value": value, "peak": value, "no_route_since": None}
+            self.log(ticker, mint, "BUY", f"{reason}, RISK green; size {size / LAMPORTS:.4f} SOL", f"{entry:.12f}")
+            self.save()
+
+    def close(self, mint, proceeds, reason, stopped):
+        with self.lock:
+            p = self.state["positions"].pop(mint)
+            self.state["cash"] += proceeds
+            if stopped:
+                self.state["stopped"][mint] = utc(self.clock()).date().isoformat()
+            pnl = proceeds / p["cost"] - 1
+            peak = p["peak"] / p["cost"] - 1
+            self.state["closed"].append(round(pnl, 6))
+            exit_price = (proceeds + FEE_LAMPORTS) / LAMPORTS / (p["tokens"] / 10 ** p["decimals"]) if proceeds else 0
+            self.log(p["ticker"], mint, "SELL", f"{reason}; peak {peak:+.1%}", f"{p['entry']:.12f}", f"{exit_price:.12f}", f"{100 * pnl:.2f}")
+            self.save()
+
+    def watch(self):
+        """Apply the stop and the time stop to every open position."""
+        with self.lock:
+            self.roll_day()
+            mints = list(self.state["positions"])
+        for mint in mints:
+            p = self.state["positions"][mint]
+            try:
+                value = int(self.sources.quote(mint, WSOL, p["tokens"])["outAmount"]) - FEE_LAMPORTS
+                with self.lock:
+                    p["value"], p["peak"], p["no_route_since"] = value, max(p["peak"], value), None
+                    self.save()
+                net, move = value / p["cost"] - 1, value / p["mark"] - 1
+                age = self.clock() - p["opened"]
+                if net <= STOP:
+                    reason, stopped = f"stop at {STOP:.0%}, triggered at {net:.1%}", True
+                elif age >= TIME_STOP_SECONDS and abs(move) < TIME_STOP_MOVE:
+                    reason, stopped = f"time stop after {age / 60:.0f} min, price moved {move:+.1%}", False
+                else:
+                    continue
+                out = self.fill(mint, WSOL, p["tokens"])
+                if out is not None:
+                    self.close(mint, max(0, out - FEE_LAMPORTS), reason, stopped)
+                # A missed exit is tried again on the next pass, at the price then.
+            except NoRoute:
+                with self.lock:
+                    p["no_route_since"] = p["no_route_since"] or self.clock()
+                    p["value"] = 0
+                    self.save()
+                if self.clock() - p["no_route_since"] >= UNSELLABLE_SECONDS:
+                    self.close(mint, 0, "unsellable, no route for 5 min", True)
+            except DataUnavailable as e:
+                print(f"{utc(self.clock()):%H:%M:%S} WARNING no price for {clean(p['ticker'])}, stop not checked: {e}", flush=True)
+
+    # --- SCOUT -> SAFETY -> CLUSTER
+
+    def consider(self, pool, attempts=0):
+        candidate = Candidate(self.sources, pool, int(self.equity() * SIZE))
+        try:
+            ok, reason = evaluate(candidate, self.filters)
+            if ok:
+                self.enter({**pool, "decimals": int(candidate.mint_info["decimals"])}, reason)
+            else:
+                self.log(pool["ticker"], pool["mint"], "SKIP", reason)
+        except DataUnavailable as e:
+            if attempts + 1 < DATA_ATTEMPTS:
+                self.retry[pool["pool"]] = (pool, attempts + 1, self.clock() + DATA_RETRY_SECONDS)
+                return
+            self.log(pool["ticker"], pool["mint"], "SKIP", f"data unavailable after {DATA_ATTEMPTS} tries: {e}")
+        self.retry.pop(pool["pool"], None)
+        with self.lock:
+            self.state["seen"][pool["pool"]] = self.clock()
+            self.save()
+
+    def scan(self):
+        for pool, attempts, due in list(self.retry.values()):
+            if due <= self.clock():
+                self.consider(pool, attempts)
+        fresh = {}
+        first_scan = not self.state["seen"]
+        for page in range(1, 6):
+            pools = self.sources.new_pools(page)
+            new = [p for p in pools if p["pool"] not in self.state["seen"] and p["pool"] not in self.retry]
+            fresh.update((p["pool"], p) for p in new)
+            if first_scan or len(new) < len(pools) or not pools:
+                break
+        # Most liquid first, so a real candidate doesn't wait behind the rest.
+        for pool in sorted(fresh.values(), key=lambda p: -(p["liquidity"] or 0)):
+            self.consider(pool)
+        return len(fresh)
+
+    def summary(self):
+        with self.lock:
+            s, closed = self.state, self.state["closed"]
+            lines = [f"PAPER equity {self.equity() / LAMPORTS:.4f} SOL ({self.equity() / s['start'] - 1:+.2%}), cash {s['cash'] / LAMPORTS:.4f}, {len(closed)} closed, {sum(p > 0 for p in closed)} winners"]
+            lines += [f"  open {clean(p['ticker'])}: {p['value'] / p['cost'] - 1:+.1%}" for p in s["positions"].values()]
+            return "\n".join(lines)
+
+
+def run(desk, minutes=None):
+    stop = threading.Event()
+    crash = []
+
+    def loop(step, seconds):
+        try:
+            while not stop.is_set():
+                try:
+                    step()
+                except DataUnavailable as e:
+                    print(f"WARNING {step.__name__}: {e}", flush=True)
+                stop.wait(seconds)
+        except Exception as e:  # stop both loops: never scan while exits are unwatched
+            crash.append(e)
+            stop.set()
+
+    threads = [threading.Thread(target=loop, args=a) for a in ((desk.watch, WATCH_SECONDS), (desk.scan, SCAN_SECONDS))]
+    for t in threads:
+        t.start()
+    try:
+        stop.wait(minutes * 60 if minutes else None)
+    except KeyboardInterrupt:
+        pass
+    stop.set()
+    for t in threads:
+        t.join()
+    print(desk.summary())
+    if desk.state["positions"]:
+        print("WARNING: open paper positions are not watched while the bot is stopped.")
+    if crash:
+        raise crash[0]
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Memecoin desk paper trader. Never sends a transaction.")
+    parser.add_argument("--minutes", type=float, help="how long to run (default: until Ctrl-C)")
+    parser.add_argument("--balance", type=float, default=10.0, help="starting paper balance in SOL, used on the first run only")
+    parser.add_argument("--status", action="store_true", help="show the paper account and exit")
+    args = parser.parse_args()
+    if args.balance <= 0:
+        parser.error("--balance must be positive")
+    if args.status:
+        return print(Desk(Sources(), args.balance).summary())
+    with open(HERE / "bot.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error("the bot is already running")
+        run(Desk(Sources(), args.balance), args.minutes)
+
+
+if __name__ == "__main__":
+    main()

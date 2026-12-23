@@ -1,0 +1,16 @@
+# Owner's entry filters. The bot runs them in this order and stops at the first
+# one that isn't green. Only the owner changes this file.
+filters:                        # cheapest check first
+  - liquidity_usd:    ">= 8000"   # SCOUT
+  - mint_authority:   revoked     # SAFETY
+  - freeze_authority: revoked     # SAFETY
+  - lp_burned_pct:    100         # SAFETY
+  - top10_pct:        "<= 25"     # SAFETY
+  - dev_wallet_pct:   "<= 5"      # SAFETY
+  - sell_sim:         pass        # SAFETY
+  - bundled_wallets:  none        # CLUSTER
+  - copycat_ticker:   false       # CLUSTER
+
+verdict:
+  all_green: send_to_risk         # RISK sizes it, EXECUTOR buys
+  any_red:   skip_and_log         # reason goes in the log
