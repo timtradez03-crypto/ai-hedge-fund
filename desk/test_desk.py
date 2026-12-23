@@ -3,7 +3,8 @@ import csv
 import pytest
 
 from desk import checks
-from desk.bot import Desk, FEE_LAMPORTS, LAMPORTS
+from desk import bot
+from desk.bot import Desk, FEE_LAMPORTS, LAMPORTS, run, ShadowBook
 from desk.checks import Candidate, compare, evaluate, load_filters
 from desk.risk import should_exit, size_entry
 from desk.sources import DataUnavailable, NoRoute, WSOL
@@ -83,6 +84,12 @@ def desk(fake, tmp_path):
     d = Desk(fake, 10, tmp_path / "state.json", tmp_path / "log.csv", clock=lambda: d.now, sleep=lambda s: None)
     d.now = DAY
     return d
+
+
+@pytest.fixture
+def shadow(desk, fake, tmp_path):
+    desk.shadow = ShadowBook(fake, 10, tmp_path / "s.json", tmp_path / "s.csv", clock=desk.clock, sleep=desk.sleep)
+    return desk.shadow
 
 
 def rows(desk):
@@ -315,3 +322,67 @@ def test_state_survives_restart_and_pools_are_logged_once(desk, fake):
 def test_token_text_cannot_become_a_formula_or_new_row(desk):
     desk.log("=HYPERLINK(1)\nBUY", "MINT", "SKIP", "SCOUT")
     assert rows(desk)[0]["ticker"] == "'=HYPERLINK(1) BUY"
+
+
+def test_shadow_follows_a_cluster_skip_without_touching_the_paper_account(desk, shadow, fake):
+    fake.rug["graphInsidersDetected"] = 3
+    cash = desk.state["cash"]
+    desk.scan()
+    assert [r["verdict"] for r in rows(desk)] == ["SKIP"]
+    assert rows(shadow)[0]["mode"] == "SHADOW" and rows(shadow)[0]["verdict"] == "BUY"
+    fake.price *= 0.87
+    desk.watch()
+    shadow.watch()
+    assert float(rows(shadow)[1]["pnl_pct"]) < -12
+    assert desk.state["cash"] == cash and not desk.state["positions"] and len(rows(desk)) == 1
+    assert desk.risk("MINT")[0] > 0  # a shadow stop-out doesn't change paper decisions
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda f: None,  # a real paper buy
+        lambda f: f.info.update(mintAuthority="a"),  # a SAFETY skip
+        lambda f: f.pools[0].update(liquidity=10.0),  # a SCOUT skip
+    ],
+)
+def test_shadow_ignores_everything_else(desk, shadow, fake, change):
+    change(fake)
+    desk.scan()
+    assert len(rows(desk)) == 1 and not shadow.log_file.exists()
+
+
+def test_shadow_price_outage_does_not_retry_or_relog_the_coin(desk, shadow, fake):
+    fake.rug["graphInsidersDetected"] = 3
+    shadow.fill = lambda *a: (_ for _ in ()).throw(DataUnavailable("x"))
+    desk.scan()
+    desk.scan()
+    assert len(rows(desk)) == 1 and not desk.retry
+    assert [r["verdict"] for r in rows(shadow)] == ["SKIP"]
+
+
+def test_shadow_held_while_the_bot_was_off_is_voided(desk, shadow, fake):
+    fake.rug["graphInsidersDetected"] = 3
+    desk.scan()
+    shadow.watch()
+    desk.now += 3600
+    fake.price *= 5
+    shadow.watch()
+    assert rows(shadow)[-1]["verdict"] == "VOID" and shadow.state["closed"] == []
+
+
+def test_timed_run_keeps_watching_until_positions_close(desk, shadow, fake, monkeypatch):
+    monkeypatch.setattr(bot, "WATCH_SECONDS", 0.01)
+    monkeypatch.setattr(bot, "SCAN_SECONDS", 0.01)
+    fake.rug["graphInsidersDetected"] = 3
+    watch, count = shadow.watch, []
+
+    def later():
+        count.append(1)
+        if len(count) == 50:
+            fake.price *= 0.5
+        watch()
+
+    shadow.watch = later
+    run(desk, 0.001)
+    assert len(count) >= 50 and not shadow.state["positions"]

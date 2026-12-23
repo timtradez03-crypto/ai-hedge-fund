@@ -17,7 +17,7 @@ from pathlib import Path
 import threading
 import time
 
-from desk.checks import Candidate, evaluate, load_filters
+from desk.checks import Candidate, evaluate, load_filters, stopped_by_cluster_only
 from desk.risk import should_exit, size_entry, SIZE, STOP
 from desk.sources import DataUnavailable, NoRoute, Sources, WSOL
 
@@ -35,6 +35,8 @@ LATENCY_SECONDS = 2  # assumed gap between deciding and landing
 SCAN_SECONDS = 20
 WATCH_SECONDS = 5
 UNSELLABLE_SECONDS = 300
+WIND_DOWN_SECONDS = 30 * 60  # after a timed run, keep watching open positions this long
+SHADOW_GAP_SECONDS = 120
 DATA_ATTEMPTS, DATA_RETRY_SECONDS = 4, 45
 
 
@@ -49,6 +51,9 @@ def clean(text):
 
 
 class Desk:
+    mode = "PAPER"
+    shadow = None  # optional ShadowBook
+
     def __init__(self, sources, balance_sol=10.0, state_file=HERE / "state.json", log_file=HERE / "log.csv", clock=time.time, sleep=time.sleep):
         self.sources, self.clock, self.sleep = sources, clock, sleep
         self.state_file, self.log_file = Path(state_file), Path(log_file)
@@ -74,9 +79,9 @@ class Desk:
             w = csv.writer(f, lineterminator="\n")
             if new:
                 w.writerow(["time_utc", "mode", "ticker", "mint", "verdict", "reason", "entry_price", "exit_price", "pnl_pct"])
-            w.writerow([utc(self.clock()).strftime("%Y-%m-%dT%H:%M:%SZ"), "PAPER", clean(ticker), clean(mint), verdict, clean(reason), entry, exit_, pnl])
+            w.writerow([utc(self.clock()).strftime("%Y-%m-%dT%H:%M:%SZ"), self.mode, clean(ticker), clean(mint), verdict, clean(reason), entry, exit_, pnl])
         if not reason.startswith("SCOUT"):
-            print(f"{utc(self.clock()):%H:%M:%S} {verdict} {clean(ticker)}: {clean(reason)} {pnl}", flush=True)
+            print(f"{utc(self.clock()):%H:%M:%S} {self.mode} {verdict} {clean(ticker)}: {clean(reason)} {pnl}", flush=True)
 
     # --- RISK
 
@@ -139,7 +144,7 @@ class Desk:
             self.state["cash"] -= cost
             now = self.clock()
             self.state["positions"][mint] = {"ticker": ticker, "tokens": tokens, "decimals": pool["decimals"], "cost": cost, "entry": entry, "opened": now, "mark": value, "value": value, "peak": value, "banked": 0, "sold": 0, "trail_peak": None, "no_route_since": None}
-            self.log(ticker, mint, "BUY", f"{reason}, RISK green; size {size / LAMPORTS:.4f} SOL", f"{entry:.12f}")
+            self.log(ticker, mint, "BUY", f"{reason}, {why}; size {size / LAMPORTS:.4f} SOL", f"{entry:.12f}")
             self.save()
 
     def sell_half(self, mint, half, proceeds, value, net):
@@ -226,12 +231,15 @@ class Desk:
 
     def consider(self, pool, attempts=0):
         candidate = Candidate(self.sources, pool, int(self.equity() * SIZE), paper=True)
+        shadow_reason = None
         try:
             ok, reason = evaluate(candidate, self.filters)
             if ok:
                 self.enter({**pool, "decimals": int(candidate.mint_info["decimals"])}, reason)
             else:
                 self.log(pool["ticker"], pool["mint"], "SKIP", reason)
+                if self.shadow and stopped_by_cluster_only(candidate):
+                    shadow_reason = reason
         except DataUnavailable as e:
             if attempts + 1 < DATA_ATTEMPTS:
                 self.retry[pool["pool"]] = (pool, attempts + 1, self.clock() + DATA_RETRY_SECONDS)
@@ -241,6 +249,8 @@ class Desk:
         with self.lock:
             self.state["seen"][pool["pool"]] = self.clock()
             self.save()
+        if shadow_reason:
+            self.shadow.follow({**pool, "decimals": int(candidate.mint_info["decimals"])}, candidate.position_lamports, shadow_reason)
 
     def scan(self):
         for pool, attempts, due in list(self.retry.values()):
@@ -267,37 +277,102 @@ class Desk:
             return "\n".join(lines)
 
 
+class ShadowBook(Desk):
+    """What the exit rules would have returned on coins only CLUSTER stopped.
+
+    Same quotes, fills and exits as the paper account, but its own log and
+    state. It never touches the paper balance and never affects a buy decision.
+    The daily cap is ignored so that every such coin gets measured.
+    """
+
+    mode = "SHADOW"
+
+    def risk(self, mint):
+        with self.lock:
+            self.roll_day()
+            if mint in self.state["positions"]:
+                return 0, "already followed"
+            if mint in self.state["stopped"]:
+                return 0, "stopped out today, no re-entry"
+            return self.size, "not a paper buy"
+
+    def follow(self, pool, size, reason):
+        self.size = size
+        try:
+            self.enter(pool, reason)
+        except DataUnavailable as e:
+            self.log(pool["ticker"], pool["mint"], "SKIP", f"no price to follow: {e}")
+
+    def watch(self):
+        """Void anything held while the bot was off: its exits were not observed."""
+        with self.lock:
+            now = self.clock()
+            if now - self.state.get("watched", now) > SHADOW_GAP_SECONDS:
+                for mint in list(self.state["positions"]):
+                    p = self.state["positions"].pop(mint)
+                    self.log(p["ticker"], mint, "VOID", "bot was off, exit not observed, not counted", f"{p['entry']:.12f}")
+            self.state["watched"] = now
+            self.save()
+        super().watch()
+
+    def summary(self):
+        with self.lock:
+            closed = self.state["closed"]
+            average = f", average {sum(closed) / len(closed):+.2%} per trade" if closed else ""
+            lines = [f"SHADOW {len(closed)} closed, {sum(p > 0 for p in closed)} winners{average}"]
+            lines += [f"  following {clean(p['ticker'])}: {(p['value'] + p.get('banked', 0)) / p['cost'] - 1:+.1%}" for p in self.state["positions"].values()]
+            return "\n".join(lines)
+
+
 def run(desk, minutes=None):
-    stop = threading.Event()
+    stop, no_scan = threading.Event(), threading.Event()
+    books = [desk] + ([desk.shadow] if desk.shadow else [])
     crash = []
 
-    def loop(step, seconds):
+    def loop(step, seconds, done):
         try:
-            while not stop.is_set():
+            while not done.is_set():
                 try:
                     step()
                 except DataUnavailable as e:
                     print(f"WARNING {step.__name__}: {e}", flush=True)
-                stop.wait(seconds)
+                done.wait(seconds)
         except Exception as e:  # stop both loops: never scan while exits are unwatched
             crash.append(e)
+            no_scan.set()
             stop.set()
 
-    threads = [threading.Thread(target=loop, args=a) for a in ((desk.watch, WATCH_SECONDS), (desk.scan, SCAN_SECONDS))]
+    threads = [threading.Thread(target=loop, args=a) for a in [(b.watch, WATCH_SECONDS, stop) for b in books] + [(desk.scan, SCAN_SECONDS, no_scan)]]
     for t in threads:
         t.start()
     try:
         stop.wait(minutes * 60 if minutes else None)
+        no_scan.set()
+        threads[-1].join()  # let a buy in progress finish
+        deadline = time.monotonic() + WIND_DOWN_SECONDS
+        if any(b.state["positions"] for b in books) and not crash:
+            print(f"Scanning finished. Watching open positions for up to {WIND_DOWN_SECONDS // 60} more minutes.", flush=True)
+        while any(b.state["positions"] for b in books) and time.monotonic() < deadline and not stop.wait(1):
+            pass
     except KeyboardInterrupt:
         pass
+    no_scan.set()
     stop.set()
     for t in threads:
         t.join()
-    print(desk.summary())
+    for b in books:
+        print(b.summary())
     if desk.state["positions"]:
         print("WARNING: open paper positions are not watched while the bot is stopped.")
     if crash:
         raise crash[0]
+
+
+def open_desk(balance):
+    sources = Sources()
+    desk = Desk(sources, balance)
+    desk.shadow = ShadowBook(sources, balance, HERE / "shadow_state.json", HERE / "shadow_log.csv")
+    return desk
 
 
 def main():
@@ -309,13 +384,14 @@ def main():
     if args.balance <= 0:
         parser.error("--balance must be positive")
     if args.status:
-        return print(Desk(Sources(), args.balance).summary())
+        desk = open_desk(args.balance)
+        return print(desk.summary() + "\n" + desk.shadow.summary())
     with open(HERE / "bot.lock", "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             parser.error("the bot is already running")
-        run(Desk(Sources(), args.balance), args.minutes)
+        run(open_desk(args.balance), args.minutes)
 
 
 if __name__ == "__main__":

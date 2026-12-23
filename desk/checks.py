@@ -38,6 +38,7 @@ class Candidate:
         self.sources, self.pool, self.position_lamports = sources, pool, position_lamports
         self.paper = paper  # only paper mode lets untraceable wallets through CLUSTER
         self.mint = pool["mint"]
+        self.passed = set()  # names of the filters that came back green
         self._mint_info = self._report = None
 
     @property
@@ -271,6 +272,11 @@ def load_filters(path=FILTERS_FILE):
     return filters
 
 
+def stopped_by_cluster_only(candidate):
+    """Every SCOUT and SAFETY filter was green, and a CLUSTER one was not."""
+    return candidate.passed >= {n for n, c in CHECKS.items() if c[0] != "CLUSTER"} and candidate.passed != set(CHECKS)
+
+
 def evaluate(candidate, filters):
     """(all green?, reason). Stops at the first filter that isn't green."""
     note = ""
@@ -279,6 +285,7 @@ def evaluate(candidate, filters):
         status, reason = check(candidate, rule)
         if status != GREEN:
             return False, f"{agent} {status} [{name}]: {reason}"
+        candidate.passed.add(name)
         if name == "bundled_wallets":
             note = reason
     return True, f"SCOUT, SAFETY and CLUSTER green ({note})"

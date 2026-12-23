@@ -14,6 +14,11 @@ Paper only: there is no wallet, key or order-sending code here.
 - `risk.py`: entry size, daily cap, stop and time stop.
 - `log.csv`: every coin looked at. Prices are SOL per token; `pnl_pct` is after
   pool fees, price impact and an assumed 0.0001 SOL per transaction.
+- `shadow_log.csv`: shadow trades. When a coin passes SCOUT and SAFETY but CLUSTER
+  skips it, the bot follows it with the same size, fills and exits, to show what
+  the skip saved or cost. Nothing here touches the paper balance or a buy
+  decision, and the daily cap is ignored so every such coin is measured. `VOID`
+  means the bot was off, so the exit wasn't observed and isn't counted.
 - `state.json`: the paper account (local, not in git). `--balance` sets the
   starting SOL on the first run only.
 
@@ -34,6 +39,8 @@ How the rules are applied:
 - **Unsellable**: no sell route for 5 minutes is booked as a total loss.
 
 Limits: only pairs GeckoTerminal lists as new are seen, and each pool is judged
-once. Stops are not watched while the bot is off. Holder data comes from
+once. A run with `--minutes` stops scanning on time, then
+watches open positions for up to 30 more minutes. Stops are not watched while
+the bot is off. Holder data comes from
 RugCheck and can lag. Bundle and copycat thresholds are at the top of
 `checks.py`.
