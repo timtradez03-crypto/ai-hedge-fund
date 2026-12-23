@@ -181,6 +181,18 @@ def test_shared_funder_still_blocks_in_paper_mode(desk, fake):
     assert "2 top holders funded by boss" in rows(desk)[0]["reason"]
 
 
+def test_launch_slot_is_found_up_to_twenty_thousand_transactions_back(fake):
+    def history(pages):
+        left = [[{"slot": 9, "signature": "x"}] * 1000] * (pages - 1) + [[{"slot": 1, "signature": "x"}] * 4]
+        real = Fake().signatures
+        fake.signatures = lambda address, before=None: left.pop(0) if address == "MINT" else real(address)
+
+    history(20)
+    assert "4 transactions in the launch slot" in verdict(fake)[1]
+    history(21)
+    assert "too long" in verdict(fake)[1]
+
+
 def test_never_averages_down(desk):
     desk.scan()
     desk.consider(pool())
