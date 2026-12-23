@@ -11,6 +11,7 @@ Paper only: there is no wallet, key or order-sending code here.
   isn't green skips the coin. Data that can't prove a pass is not green. One
   exception, for paper mode only: top holders too busy to trace don't block a
   buy, and the log says how many there were.
+- `risk.py`: entry size, daily cap, stop and time stop.
 - `log.csv`: every coin looked at. Prices are SOL per token; `pnl_pct` is after
   pool fees, price impact and an assumed 0.0001 SOL per transaction.
 - `state.json`: the paper account (local, not in git). `--balance` sets the
@@ -18,14 +19,15 @@ Paper only: there is no wallet, key or order-sending code here.
 
 How the rules are applied:
 
-- **Stop -12%** is measured on what the position would sell for, costs included.
-  It is checked about every 5 seconds, so a fast drop can land well past it.
+- **Stop -12%** is measured on price alone, so the loss after costs is larger. It
+  is checked about every 5 seconds, so a fast drop can land well past it.
 - **Time stop**: from minute 20 on, exit whenever price is within 5% of entry.
   A coin up 5% or more is held.
 - **Winners**: at +50% after costs, half is sold. The rest is sold once it falls
   20% from its high since then. That counts as a stop-out, so no re-entry that
   day. The final `SELL` row in the log gives the PnL of the whole trade.
-- **Daily cap -8%** blocks new buys until 00:00 UTC. Open positions keep their
+- **Daily cap -8%**, measured against the current balance (about -7.4% of the
+  day's opening balance), blocks new buys until 00:00 UTC. Open positions keep their
   own stops.
 - **Slippage 3%, one retry**: a fill fails if the quote worsens by more than 3%
   within 2 seconds, twice. A failed exit is tried again on the next pass.

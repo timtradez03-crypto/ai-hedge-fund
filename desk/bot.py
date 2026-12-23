@@ -18,19 +18,15 @@ import threading
 import time
 
 from desk.checks import Candidate, evaluate, load_filters
+from desk.risk import should_exit, size_entry, SIZE, STOP
 from desk.sources import DataUnavailable, NoRoute, Sources, WSOL
 
 HERE = Path(__file__).parent
 LAMPORTS = 1_000_000_000
 
-# RISK and EXECUTOR rules. Only the owner changes these.
-SIZE = 0.02
-STOP = -0.12
-TIME_STOP_SECONDS = 20 * 60
-TIME_STOP_MOVE = 0.05
+# Profit-taking and EXECUTOR rules. Only the owner changes these.
 TAKE_HALF = 0.50
 TRAIL = 0.20
-DAILY_LOSS_CAP = -0.08
 SLIPPAGE = 0.03
 RETRIES = 1
 
@@ -103,10 +99,10 @@ class Desk:
                 return 0, "RISK red: already holding, never average down"
             if mint in self.state["stopped"]:
                 return 0, "RISK red: stopped out today, no re-entry"
-            day = self.equity() / self.state["day_start"] - 1
-            if self.equity() <= round(self.state["day_start"] * (1 + DAILY_LOSS_CAP)):
-                return 0, f"RISK red: daily loss cap hit ({day:.1%})"
-            size = int(self.equity() * SIZE)
+            day_pnl = self.equity() - self.state["day_start"]
+            size = size_entry(self.equity(), day_pnl)
+            if not size:
+                return 0, f"RISK red: daily loss cap hit ({day_pnl / self.state['day_start']:.1%} today)"
             if size + FEE_LAMPORTS > self.state["cash"]:
                 return 0, "RISK red: not enough free cash"
             return size, "RISK green"
@@ -190,8 +186,11 @@ class Desk:
                     if trailing:
                         p["trail_peak"] = max(p["trail_peak"], value)
                     self.save()
-                net, move = value / p["cost"] - 1, value / p["mark"] - 1
-                age = self.clock() - p["opened"]
+                net = value / p["cost"] - 1
+                # Same position, same sell quote, so this is the change in price.
+                entry, price = p["mark"] + FEE_LAMPORTS, value + FEE_LAMPORTS
+                minutes = (self.clock() - p["opened"]) / 60
+                verdict = should_exit(entry, price, minutes)
                 if trailing:
                     # The trailing stop always sits above the stop and the time stop.
                     if value > p["trail_peak"] * (1 - TRAIL):
@@ -203,10 +202,10 @@ class Desk:
                     if out is not None:
                         self.sell_half(mint, half, max(0, out - FEE_LAMPORTS), value, net)
                     continue
-                elif net <= STOP:
-                    reason, stopped = f"stop at {STOP:.0%}, triggered at {net:.1%}", True
-                elif age >= TIME_STOP_SECONDS and abs(move) < TIME_STOP_MOVE:
-                    reason, stopped = f"time stop after {age / 60:.0f} min, price moved {move:+.1%}", False
+                elif verdict == "STOP":
+                    reason, stopped = f"stop at {STOP:.0%}, price moved {price / entry - 1:.1%}", True
+                elif verdict == "TIME":
+                    reason, stopped = f"time stop after {minutes:.0f} min, price moved {price / entry - 1:+.1%}", False
                 else:
                     continue
                 out = self.fill(mint, WSOL, p["tokens"])

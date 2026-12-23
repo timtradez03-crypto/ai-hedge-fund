@@ -5,6 +5,7 @@ import pytest
 from desk import checks
 from desk.bot import Desk, FEE_LAMPORTS, LAMPORTS
 from desk.checks import Candidate, compare, evaluate, load_filters
+from desk.risk import should_exit, size_entry
 from desk.sources import DataUnavailable, NoRoute, WSOL
 
 SUPPLY = 1_000_000_000_000_000
@@ -236,6 +237,27 @@ def test_daily_loss_cap_blocks_entries_until_tomorrow(desk):
     assert "daily loss cap" in desk.risk("X")[1]
     desk.now += 86400
     assert desk.risk("X")[0] > 0
+
+
+def test_size_entry():
+    assert size_entry(1000, 0) == 20
+    assert size_entry(1000, -79) == 20
+    assert size_entry(1000, -80) == 0
+    assert size_entry(1049, 0) == 20  # rounds down, never above 2%
+
+
+def test_should_exit():
+    assert should_exit(100, 88, 1) == "STOP" and should_exit(100, 88.1, 1) is None
+    assert should_exit(100, 104, 20) == "TIME" and should_exit(100, 104, 19.9) is None
+    assert should_exit(100, 105, 20) is None and should_exit(100, 95, 20) is None
+
+
+def test_stop_ignores_trading_costs(desk, fake):
+    desk.scan()
+    desk.state["positions"]["MINT"]["cost"] = int(desk.state["positions"]["MINT"]["cost"] * 1.03)
+    fake.price *= 0.89  # 11% price drop, about 14% down after costs
+    desk.watch()
+    assert "MINT" in desk.state["positions"]
 
 
 def test_executor_gives_up_after_one_retry(desk, fake):
