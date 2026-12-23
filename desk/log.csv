@@ -927,3 +927,8 @@ time_utc,mode,ticker,mint,verdict,reason,entry_price,exit_price,pnl_pct
 2026-12-23T01:59:36Z,PAPER,MOGBATTLES,4n92w7ZAARYZAGCKd5BEhNWN8AFyNxFqUhHDNacNZTVB,SKIP,SCOUT red [liquidity_usd]: out of scope (meteora-dbc),,,
 2026-12-23T01:59:36Z,PAPER,STRATO,MrWqVpun1F9aM81sRnMsrmkFc3RRFPaPpcyxLAGpump,SKIP,"SCOUT red [liquidity_usd]: liquidity USD 0.0, need >= 8000",,,
 2026-12-23T01:59:36Z,PAPER,USOV,bbstmjPs39AQG9WX4gUNqnJ3nQKR5tmkdvmy4Ewpump,SKIP,"SCOUT red [liquidity_usd]: liquidity USD 0.0, need >= 8000",,,
+2026-12-23T02:01:15Z,PAPER,dih,43SNtBk5gKMhKcEHewNPYnUvU2sPBhaxFdg8sQTSsoh9,SKIP,SCOUT red [liquidity_usd]: out of scope (meteora-dbc),,,
+2026-12-23T02:01:15Z,PAPER,Chadmas,CnhCVJjMPdQj5WfFNzvn2DddzSo9UfsKHETWb47NHCxf,SKIP,"SAFETY red [lp_burned_pct]: LP burned % 0.0, need 100",,,
+2026-12-23T02:01:15Z,PAPER,Blizzard,AXx7UowEy42hs8ZfAY1tnpGhhEmoU5rYYdkDVZucxwMN,SKIP,SCOUT red [liquidity_usd]: out of scope (meteora-dbc),,,
+2026-12-23T02:01:17Z,PAPER,CLINT,H8KW4PKCw2vbz9hnH68eKV3jo1feiPX8kvB5FoDCczu5,SKIP,"SAFETY red [lp_burned_pct]: LP burned % 0.0, need 100",,,
+2026-12-23T02:01:18Z,PAPER,Print,8gVccVTkbBDTCo6MLAv3aFa6m8qQo5B4danWxb1ybonk,SKIP,"SAFETY red [lp_burned_pct]: LP burned % 3.3, need 100",,,
