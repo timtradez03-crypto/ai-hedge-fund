@@ -14,7 +14,8 @@ owner can change them.
 - CLUSTER: flag bundled launches, wallets funded from one source, and copycat
   tickers of coins that already ran.
 - RISK: size every entry at 2% of balance, stop at -12%, time stop after 20 min
-  if price moved < 5%, daily loss cap -8%.
+  if price moved < 5%, daily loss cap -8%. Sell half at +50%, trail the rest
+  by 20%.
 - EXECUTOR: the only agent with wallet access. Slippage 3%. One retry max.
 
 ## Rules

@@ -181,6 +181,41 @@ def test_time_stop(desk, fake, factor, minutes, held):
     assert ("MINT" in desk.state["positions"]) is held
 
 
+def test_sells_half_at_fifty_percent_then_trails_the_rest(desk, fake):
+    desk.scan()
+    tokens = desk.state["positions"]["MINT"]["tokens"]
+    fake.price *= 1.49
+    desk.watch()
+    assert desk.state["positions"]["MINT"]["tokens"] == tokens
+    fake.price *= 1.52 / 1.49
+    desk.watch()
+    assert desk.state["positions"]["MINT"]["tokens"] == tokens - tokens // 2
+    desk.now += 3600
+    fake.price *= 2 / 1.52  # new high at 2x
+    desk.watch()
+    fake.price *= 0.81
+    desk.watch()
+    assert "MINT" in desk.state["positions"] and len(rows(desk)) == 2
+    fake.price *= 0.98
+    desk.watch()
+    assert [r["verdict"] for r in rows(desk)] == ["BUY", "SELL HALF", "SELL"]
+    # Half at 1.52x, half at 2 * 0.81 * 0.98 = 1.5876x.
+    pnl = float(rows(desk)[-1]["pnl_pct"])
+    assert pnl == pytest.approx(100 * ((1.52 + 1.5876) / 2 - 1), abs=0.3)
+    assert float(rows(desk)[-1]["exit_price"]) / float(rows(desk)[-1]["entry_price"]) == pytest.approx(1.5538, abs=0.001)
+    assert desk.equity() == pytest.approx(10 * LAMPORTS + pnl / 100 * (LAMPORTS // 5 + FEE_LAMPORTS), abs=20_000)
+    assert "no re-entry" in desk.risk("MINT")[1]
+
+
+def test_missed_half_sale_changes_nothing(desk, fake):
+    desk.scan()
+    before = desk.state["cash"]
+    fake.price *= 1.6
+    desk.fill = lambda *a: None
+    desk.watch()
+    assert desk.state["cash"] == before and desk.state["positions"]["MINT"]["trail_peak"] is None
+
+
 def test_daily_loss_cap_blocks_entries_until_tomorrow(desk):
     desk.risk("X")
     desk.state["cash"] = int(desk.state["cash"] * 0.92)

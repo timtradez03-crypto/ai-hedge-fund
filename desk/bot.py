@@ -28,6 +28,8 @@ SIZE = 0.02
 STOP = -0.12
 TIME_STOP_SECONDS = 20 * 60
 TIME_STOP_MOVE = 0.05
+TAKE_HALF = 0.50
+TRAIL = 0.20
 DAILY_LOSS_CAP = -0.08
 SLIPPAGE = 0.03
 RETRIES = 1
@@ -140,8 +142,20 @@ class Desk:
         with self.lock:
             self.state["cash"] -= cost
             now = self.clock()
-            self.state["positions"][mint] = {"ticker": ticker, "tokens": tokens, "decimals": pool["decimals"], "cost": cost, "entry": entry, "opened": now, "mark": value, "value": value, "peak": value, "no_route_since": None}
+            self.state["positions"][mint] = {"ticker": ticker, "tokens": tokens, "decimals": pool["decimals"], "cost": cost, "entry": entry, "opened": now, "mark": value, "value": value, "peak": value, "banked": 0, "sold": 0, "trail_peak": None, "no_route_since": None}
             self.log(ticker, mint, "BUY", f"{reason}, RISK green; size {size / LAMPORTS:.4f} SOL", f"{entry:.12f}")
+            self.save()
+
+    def sell_half(self, mint, half, proceeds, value, net):
+        """Bank half at the profit target. The rest is then held on the trailing stop."""
+        with self.lock:
+            p = self.state["positions"][mint]
+            self.state["cash"] += proceeds
+            rest = value * (p["tokens"] - half) // p["tokens"]
+            p["banked"], p["sold"], p["tokens"] = proceeds, half, p["tokens"] - half
+            p["value"] = p["trail_peak"] = rest
+            price = (proceeds + FEE_LAMPORTS) / LAMPORTS / (half / 10 ** p["decimals"])
+            self.log(p["ticker"], mint, "SELL HALF", f"up {net:.1%}, half sold for {proceeds / LAMPORTS:.4f} SOL, rest trails by {TRAIL:.0%}; PnL is on the final SELL", f"{p['entry']:.12f}", f"{price:.12f}")
             self.save()
 
     def close(self, mint, proceeds, reason, stopped):
@@ -150,15 +164,18 @@ class Desk:
             self.state["cash"] += proceeds
             if stopped:
                 self.state["stopped"][mint] = utc(self.clock()).date().isoformat()
-            pnl = proceeds / p["cost"] - 1
+            total = proceeds + p.get("banked", 0)
+            tokens = p["tokens"] + p.get("sold", 0)
+            fees = FEE_LAMPORTS * (bool(proceeds) + bool(p.get("banked")))
+            pnl = total / p["cost"] - 1
             peak = p["peak"] / p["cost"] - 1
             self.state["closed"].append(round(pnl, 6))
-            exit_price = (proceeds + FEE_LAMPORTS) / LAMPORTS / (p["tokens"] / 10 ** p["decimals"]) if proceeds else 0
+            exit_price = (total + fees) / LAMPORTS / (tokens / 10 ** p["decimals"])  # average over both sales
             self.log(p["ticker"], mint, "SELL", f"{reason}; peak {peak:+.1%}", f"{p['entry']:.12f}", f"{exit_price:.12f}", f"{100 * pnl:.2f}")
             self.save()
 
     def watch(self):
-        """Apply the stop and the time stop to every open position."""
+        """Apply the stop, time stop, profit target and trailing stop to every open position."""
         with self.lock:
             self.roll_day()
             mints = list(self.state["positions"])
@@ -167,11 +184,26 @@ class Desk:
             try:
                 value = int(self.sources.quote(mint, WSOL, p["tokens"])["outAmount"]) - FEE_LAMPORTS
                 with self.lock:
-                    p["value"], p["peak"], p["no_route_since"] = value, max(p["peak"], value), None
+                    p["value"], p["no_route_since"] = value, None
+                    p["peak"] = max(p["peak"], value + p.get("banked", 0))
+                    trailing = p.get("trail_peak") is not None
+                    if trailing:
+                        p["trail_peak"] = max(p["trail_peak"], value)
                     self.save()
                 net, move = value / p["cost"] - 1, value / p["mark"] - 1
                 age = self.clock() - p["opened"]
-                if net <= STOP:
+                if trailing:
+                    # The trailing stop always sits above the stop and the time stop.
+                    if value > p["trail_peak"] * (1 - TRAIL):
+                        continue
+                    reason, stopped = f"trailing stop, {1 - value / p['trail_peak']:.1%} below the high", True
+                elif net >= TAKE_HALF:
+                    half = p["tokens"] // 2
+                    out = self.fill(mint, WSOL, half)
+                    if out is not None:
+                        self.sell_half(mint, half, max(0, out - FEE_LAMPORTS), value, net)
+                    continue
+                elif net <= STOP:
                     reason, stopped = f"stop at {STOP:.0%}, triggered at {net:.1%}", True
                 elif age >= TIME_STOP_SECONDS and abs(move) < TIME_STOP_MOVE:
                     reason, stopped = f"time stop after {age / 60:.0f} min, price moved {move:+.1%}", False
@@ -232,7 +264,7 @@ class Desk:
         with self.lock:
             s, closed = self.state, self.state["closed"]
             lines = [f"PAPER equity {self.equity() / LAMPORTS:.4f} SOL ({self.equity() / s['start'] - 1:+.2%}), cash {s['cash'] / LAMPORTS:.4f}, {len(closed)} closed, {sum(p > 0 for p in closed)} winners"]
-            lines += [f"  open {clean(p['ticker'])}: {p['value'] / p['cost'] - 1:+.1%}" for p in s["positions"].values()]
+            lines += [f"  open {clean(p['ticker'])}: {(p['value'] + p.get('banked', 0)) / p['cost'] - 1:+.1%}" for p in s["positions"].values()]
             return "\n".join(lines)
 
 

@@ -19,7 +19,10 @@ How the rules are applied:
 - **Stop -12%** is measured on what the position would sell for, costs included.
   It is checked about every 5 seconds, so a fast drop can land well past it.
 - **Time stop**: from minute 20 on, exit whenever price is within 5% of entry.
-  A coin up 5% or more is held. There is no take-profit rule.
+  A coin up 5% or more is held.
+- **Winners**: at +50% after costs, half is sold. The rest is sold once it falls
+  20% from its high since then. That counts as a stop-out, so no re-entry that
+  day. The final `SELL` row in the log gives the PnL of the whole trade.
 - **Daily cap -8%** blocks new buys until 00:00 UTC. Open positions keep their
   own stops.
 - **Slippage 3%, one retry**: a fill fails if the quote worsens by more than 3%
