@@ -226,7 +226,7 @@ class Desk:
     # --- SCOUT -> SAFETY -> CLUSTER
 
     def consider(self, pool, attempts=0):
-        candidate = Candidate(self.sources, pool, int(self.equity() * SIZE))
+        candidate = Candidate(self.sources, pool, int(self.equity() * SIZE), paper=True)
         try:
             ok, reason = evaluate(candidate, self.filters)
             if ok:

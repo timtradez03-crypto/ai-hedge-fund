@@ -34,8 +34,9 @@ RAN_FDV, RAN_LIQUIDITY = 1_000_000, 50_000
 class Candidate:
     """One pool, with data fetched once and only when a check needs it."""
 
-    def __init__(self, sources, pool, position_lamports):
+    def __init__(self, sources, pool, position_lamports, paper=False):
         self.sources, self.pool, self.position_lamports = sources, pool, position_lamports
+        self.paper = paper  # only paper mode lets untraceable wallets through CLUSTER
         self.mint = pool["mint"]
         self._mint_info = self._report = None
 
@@ -213,8 +214,9 @@ def bundled_wallets(c, rule):
     if launch is None:
         return UNKNOWN, "mint history too long to check the launch slot"
     if untraced:
-        return UNKNOWN, f"funding source not traceable for {untraced} of {min(TRACED_WALLETS, len(c.holders))} top holders"
-    return GREEN, "no bundle or shared funding found"
+        reason = f"funding source not traceable for {untraced} of {min(TRACED_WALLETS, len(c.holders))} top holders"
+        return (GREEN if c.paper else UNKNOWN), reason
+    return GREEN, "all top holders traced"
 
 
 def _normal(ticker):
@@ -271,9 +273,12 @@ def load_filters(path=FILTERS_FILE):
 
 def evaluate(candidate, filters):
     """(all green?, reason). Stops at the first filter that isn't green."""
+    note = ""
     for name, rule in filters:
         agent, check, _ = CHECKS[name]
         status, reason = check(candidate, rule)
         if status != GREEN:
             return False, f"{agent} {status} [{name}]: {reason}"
-    return True, "SCOUT, SAFETY and CLUSTER green"
+        if name == "bundled_wallets":
+            note = reason
+    return True, f"SCOUT, SAFETY and CLUSTER green ({note})"

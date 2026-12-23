@@ -8,7 +8,9 @@ Paper only: there is no wallet, key or order-sending code here.
     python -m pytest desk
 
 - `filters.yaml`: the owner's entry filters, run in order. The first one that
-  isn't green skips the coin. Data that can't prove a pass is not green.
+  isn't green skips the coin. Data that can't prove a pass is not green. One
+  exception, for paper mode only: top holders too busy to trace don't block a
+  buy, and the log says how many there were.
 - `log.csv`: every coin looked at. Prices are SOL per token; `pnl_pct` is after
   pool fees, price impact and an assumed 0.0001 SOL per transaction.
 - `state.json`: the paper account (local, not in git). `--balance` sets the

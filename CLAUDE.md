@@ -12,7 +12,8 @@ owner can change them.
 - SAFETY: mint + freeze revoked, LP burned 100%, top-10 holders <= 25%,
   dev wallet <= 5%, sell simulation passes with tax <= 1%.
 - CLUSTER: flag bundled launches, wallets funded from one source, and copycat
-  tickers of coins that already ran.
+  tickers of coins that already ran. A wallet whose funding can't be traced
+  blocks the buy, except in PAPER mode, where it is logged instead.
 - RISK: size every entry at 2% of balance, stop at -12%, time stop after 20 min
   if price moved < 5%, daily loss cap -8%. Sell half at +50%, trail the rest
   by 20%.

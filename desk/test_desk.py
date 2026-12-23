@@ -93,7 +93,7 @@ def verdict(fake, **kw):
 
 
 def test_good_coin_is_all_green(fake):
-    assert verdict(fake) == (True, "SCOUT, SAFETY and CLUSTER green")
+    assert verdict(fake) == (True, "SCOUT, SAFETY and CLUSTER green (all top holders traced)")
 
 
 def test_rules_compare_at_the_boundary():
@@ -164,6 +164,20 @@ def test_buy_is_two_percent_then_stop_and_no_reentry(desk, fake):
     assert "no re-entry" in rows(desk)[-1]["reason"]
     desk.now += 86400
     assert desk.risk("MINT")[0] > 0
+
+
+def test_untraceable_wallets_pass_in_paper_mode_only(desk, fake):
+    fake.busy.update({"w3", "w4"})
+    assert not verdict(fake)[0]
+    desk.scan()
+    assert rows(desk)[0]["verdict"] == "BUY" and "not traceable for 2 of 10" in rows(desk)[0]["reason"]
+
+
+def test_shared_funder_still_blocks_in_paper_mode(desk, fake):
+    fake.busy.add("w3")
+    fake.funders.update(w1="boss", w7="boss")
+    desk.scan()
+    assert "2 top holders funded by boss" in rows(desk)[0]["reason"]
 
 
 def test_never_averages_down(desk):
