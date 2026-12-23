@@ -106,11 +106,11 @@ def _authority(name):
 
 
 def lp_burned_pct(c, rule):
+    if c.pool["dex"] == "pump-fun":
+        return RED, "still on the bonding curve, no LP to burn"
     market = next((m for m in c.report["markets"] if m.get("pubkey") == c.pool["pool"]), None)
     reserve = int(((market or {}).get("lp") or {}).get("reserveSupply") or 0)
-    if not market or not market.get("mintLP") or reserve <= 0:
-        if c.pool["dex"] == "pump-fun":
-            return RED, "still on the bonding curve, no LP to burn"
+    if not market or market.get("mintLP") in (None, "", SYSTEM_PROGRAM) or reserve <= 0:
         raise DataUnavailable("LP data not indexed yet")
     left = c.sources.token_supply(market["mintLP"])
     return numeric(100 * max(0, reserve - left) / reserve, rule, "LP burned %")

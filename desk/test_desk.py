@@ -103,6 +103,12 @@ def test_rules_compare_at_the_boundary():
     assert compare(100, 100) and not compare(99.9, 100)
 
 
+def test_bonding_curve_coin_has_no_lp(fake):
+    fake.rug["markets"][0].update(mintLP=checks.SYSTEM_PROGRAM, lp={"reserveSupply": 1})
+    ok, reason = verdict(fake, dex="pump-fun")
+    assert not ok and "bonding curve" in reason and fake.calls == []
+
+
 def test_filters_must_be_complete(tmp_path):
     f = tmp_path / "f.yaml"
     f.write_text(checks.FILTERS_FILE.read_text().replace('  - top10_pct:        "<= 25"     # SAFETY\n', ""))
